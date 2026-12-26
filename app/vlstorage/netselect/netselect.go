@@ -85,6 +85,9 @@ type Storage struct {
 	sns []*storageNode
 
 	disableCompression bool
+
+	colocatedFields     [][]string
+	misplacedLogsFilter *logstorage.Filter
 }
 
 type storageNode struct {
@@ -398,9 +401,17 @@ func (sn *storageNode) getRequestURL(path string) string {
 // If disableCompression is set, then uncompressed responses are received from storage nodes.
 //
 // Call MustStop on the returned storage when it is no longer needed.
-func NewStorage(addrs []string, authCfgs []*promauth.Config, isTLSs []bool, disableCompression bool) *Storage {
+func NewStorage(addrs []string, authCfgs []*promauth.Config, isTLSs []bool, disableCompression bool, colocatedFields [][]string) *Storage {
 	s := &Storage{
 		disableCompression: disableCompression,
+		colocatedFields:    colocatedFields,
+	}
+	if len(colocatedFields) > 0 {
+		f, err := logstorage.ParseFilter(logstorage.ReroutedFieldName + ":=1")
+		if err != nil {
+			logger.Panicf("BUG: cannot parse filter for misplaced logs: %s", err)
+		}
+		s.misplacedLogsFilter = f
 	}
 
 	sns := make([]*storageNode, len(addrs))
@@ -420,6 +431,9 @@ func (s *Storage) MustStop() {
 // RunQuery runs the given qctx and calls writeBlock for the returned data blocks
 func (s *Storage) RunQuery(qctx *logstorage.QueryContext, writeBlock logstorage.WriteDataBlockFunc) error {
 	nqr := logstorage.NewNetQueryRunner(qctx, s.RunQuery, writeBlock)
+	if len(s.colocatedFields) > 0 {
+		nqr.SetColocatedFields(s.colocatedFields, s.misplacedLogsFilter)
+	}
 
 	search := func(stopCh <-chan struct{}, q *logstorage.Query, writeBlock logstorage.WriteDataBlockFunc) error {
 		qctxLocal := qctx.WithQuery(q)

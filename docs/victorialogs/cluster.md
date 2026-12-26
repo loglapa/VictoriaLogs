@@ -93,6 +93,9 @@ It continues accepting incoming logs when some of the `vlstorage` nodes are temp
 without any delays. This allows performing maintenance tasks for `vlstorage` nodes (such as upgrades, configuration updates, etc.) without worrying about data loss.
 Make sure that the remaining `vlstorage` nodes have enough capacity for the increased data ingestion workload, in order to avoid availability problems.
 
+`vlstorage` nodes store the logs, which `vlinsert` reroutes from unavailable or overloaded `vlstorage` nodes, with the `_rerouted` field set to `1`.
+For example, `_rerouted:=1 | stats count()` returns the number of such logs.
+
 VictoriaLogs cluster returns `502 Bad Gateway` errors for [incoming queries](https://docs.victoriametrics.com/victorialogs/querying/)
 if some of the `vlstorage` nodes are unavailable or expose an internal API version incompatible with `vlselect`. This guarantees consistent query responses
 (e.g. all the stored logs are taken into account during the query) during maintenance tasks at `vlstorage` nodes. Note that all the newly incoming logs are properly stored
@@ -246,6 +249,30 @@ Every `vlstorage` node can be used as a single-node VictoriaLogs instance:
 
 See [these docs](https://docs.victoriametrics.com/victorialogs/cluster/#tls) on how to protect communications between
 multiple levels of `vlinsert` and `vlselect` nodes.
+
+### Colocated fields
+
+`vlselect` splits every query into a part executed at `-storageNode` nodes and a part executed at `vlselect`, which merges the results from `-storageNode` nodes.
+For example, `stats by (host) count()` is executed as partial `count()` per `host` at every `-storageNode`, and then `vlselect` sums the partial results per `host`.
+`vlselect` also executes every [subquery](https://docs.victoriametrics.com/victorialogs/logsql/#subquery-filter) and sends its results to `-storageNode` nodes.
+
+This work can be moved to `-storageNode` nodes if all the logs with the same value of some field are stored at a single `-storageNode`.
+This is usually the case only for [multi-level cluster setup](https://docs.victoriametrics.com/victorialogs/cluster/#multi-level-cluster-setup),
+since `vlinsert` spreads the logs among its `-storageNode` nodes. For example, if every log stream is sent to a single lower-level cluster,
+then pass `-storageNode.colocatedFields=_stream_id` to the top-level `vlselect`. Then it executes queries such as `stats by (_stream_id) count()`,
+`_stream_id:in(...)` or [`stream_context`](https://docs.victoriametrics.com/victorialogs/logsql/#stream_context-pipe) at the lower-level clusters,
+and only concatenates their results.
+
+Delimit fields by `^^` if all the logs with the same value of any of these fields are stored at a single `-storageNode`.
+For example, `-storageNode.colocatedFields='field1^^field2'` means that the logs with `field1="abc"` and the logs with `field2="abc"`
+are stored at the same `-storageNode`. Logs without the field are treated as logs with an empty field value, so they must be stored at a single `-storageNode` too.
+
+The `-storageNode.colocatedFields` flag describes `-storageNode` nodes of the `vlselect` where it is set. Lower-level `vlselect` nodes use their own `-storageNode.colocatedFields`.
+Never set the flag if the logs are spread among `-storageNode` nodes in another way, since this leads to incorrect query results.
+
+The logs [rerouted](https://docs.victoriametrics.com/victorialogs/cluster/#high-availability) from unavailable or overloaded nodes are stored at another node.
+So `vlselect` checks whether the logs with `_rerouted:=1` exist on the query time range before using `-storageNode.colocatedFields`.
+If such logs exist, or some `-storageNode` nodes are unavailable during the check, then the query is executed in the usual way.
 
 ## Security
 

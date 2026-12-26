@@ -17,7 +17,7 @@ func TestSplitQueryToRemoteAndLocal(t *testing.T) {
 		}
 
 		qStrBefore := q.String()
-		qRemote, pipesLocal := splitQueryToRemoteAndLocal(q)
+		qRemote, pipesLocal := splitQueryToRemoteAndLocal(q, nil)
 		qStrAfter := q.String()
 
 		if qStrBefore != qStrAfter {
@@ -119,6 +119,82 @@ func TestSplitQueryToRemoteAndLocal(t *testing.T) {
 	f(`options(global_filter=(_time:5m)) foo | join by (x) (bar:in(a | keep x))`, `options(global_filter=(_time:5m)) foo`, `join by (x) (options(global_filter=(_time:5m)) bar:in(options(global_filter=(_time:5m)) a | fields x))`)
 }
 
+func TestSplitQueryToRemoteAndLocalColocated(t *testing.T) {
+	f := func(colocatedFields [][]string, qStr, remoteQueryExpected, localPipesExpected string) {
+		t.Helper()
+
+		q, err := ParseQuery(qStr)
+		if err != nil {
+			t.Fatalf("cannot parse query: %s", err)
+		}
+
+		qRemote, pipesLocal := splitQueryToRemoteAndLocal(q, newColocatedFields(colocatedFields))
+
+		remoteQuery := qRemote.String()
+		if remoteQuery != remoteQueryExpected {
+			t.Fatalf("unexpected remote query\ngot\n%s\nwant\n%s", remoteQuery, remoteQueryExpected)
+		}
+
+		a := make([]string, len(pipesLocal))
+		for i, p := range pipesLocal {
+			a[i] = p.String()
+		}
+		localPipes := strings.Join(a, " | ")
+		if localPipes != localPipesExpected {
+			t.Fatalf("unexpected local pipes\ngot\n%s\nwant\n%s", localPipes, localPipesExpected)
+		}
+	}
+
+	cf := [][]string{{"a", "b"}}
+	cfStream := [][]string{{"_stream_id"}}
+
+	f(cf, `foo | stats by (a) count() as c`, `foo | stats by (a) count(*) as c`, ``)
+	f(cf, `foo | stats by (a, _time:1h) count() as c`, `foo | stats by (a, _time:1h) count(*) as c`, ``)
+	f(cf, `foo | stats by (a:10) count() as c`, `foo | stats_remote by (a:10) count(*) as c`, `stats_local by (a:10) import_state(c) as c`)
+	f(cf, `foo | stats by (x) count() as c`, `foo | stats_remote by (x) count(*) as c`, `stats_local by (x) import_state(c) as c`)
+	f(cf, `foo | stats by (a) count() as c | stats count() as n`, `foo | stats by (a) count(*) as c | stats_remote count(*) as n`, `stats_local import_state(n) as n`)
+	f(cf, `foo | stats by (a) count() as c | filter c:>5 | sort by (c desc) | limit 10`, `foo | stats by (a) count(*) as c | filter c:>5 | sort by (c desc) limit 10`, `sort by (c desc) limit 10`)
+	f(cf, `foo | stats by (a) count() as c | stats by (c) count() as n`, `foo | stats by (a) count(*) as c | stats_remote by (c) count(*) as n`, `stats_local by (c) import_state(n) as n`)
+	f(cf, `foo | uniq by (a)`, `foo | uniq by (a)`, ``)
+	f(cf, `foo | uniq by (a, x) with hits`, `foo | uniq by (a, x) with hits`, ``)
+	f(cf, `foo | uniq by (a) limit 5`, `foo | uniq by (a) limit 5`, `limit 5`)
+	f(cf, `foo | uniq by (a) with hits limit 5`, `foo | uniq by (a) with hits limit 5`, `uniq_local by (a) limit 5`)
+	f(cf, `foo | field_values a`, `foo | field_values a`, ``)
+	f(cf, `foo | field_values a limit 5`, `foo | field_values a limit 5`, `field_values_local a limit 5`)
+	f(cf, `foo | top 5 by (a)`, `foo | stats by (a) count(*) as hits`, `first 5 by (hits desc, a) | fields a, hits`)
+	f(cf, `foo | top 5 by (a, x) rank`, `foo | stats by (a, x) count(*) as hits`, `first 5 by (hits desc, a, x) rank | fields a, x, hits, rank`)
+	f(cf, `foo | top 5 by (x)`, `foo | stats by (x) count(*) as hits`, `stats by (x) sum(hits) as hits | first 5 by (hits desc, x) | fields x, hits`)
+	f(cf, `foo | join by (a) (bar | uniq by (a)) inner`, `foo | join by (a) (bar | uniq by (a)) inner`, ``)
+	f(cf, `foo | join by (a) (bar | uniq by (a)) prefix "p_" | stats by (a) count() as c`, `foo | join by (a) (bar | uniq by (a)) prefix p_ | stats by (a) count(*) as c`, ``)
+	f(cf, `foo | join by (b) (bar | uniq by (a) | rename a as b)`, `foo | join by (b) (bar | uniq by (a) | rename a as b)`, ``)
+	f(cf, `foo | join by (a) (bar | uniq by (x) | rename x as a)`, `foo`, `join by (a) (bar | uniq by (x) | rename x as a)`)
+	f(cf, `foo | join by (x) (bar)`, `foo`, `join by (x) (bar)`)
+	f(cf, `foo | join by (a) (bar | stats count() as n | fields a, n)`, `foo`, `join by (a) (bar | stats count(*) as n | fields a, n)`)
+	f(cf, `foo | running_stats by (a) sum(x) as y`, `foo | delete y`, `running_stats by (a) sum(x) as y`)
+	f(cf, `foo | running_stats by (a) sum(x) as y | filter y:>10 | stats count() as c`, `foo | running_stats by (a) sum(x) as y | filter y:>10 | stats_remote count(*) as c`, `stats_local import_state(c) as c`)
+	f(cf, `foo | running_stats by (a) sum(x) as y | limit 10 | stats count() as c`, `foo | fields a`, `running_stats by (a) sum(x) as y | limit 10 | stats count(*) as c`)
+	f(cf, `foo | total_stats by (a) sum(x) as y | sort by (y) | limit 5`, `foo | total_stats by (a) sum(x) as y | sort by (y) limit 5`, `sort by (y) limit 5`)
+	f(cf, `foo | total_stats by (a) sum(x) as y | stats by (a) count() as c`, `foo | total_stats by (a) sum(x) as y | stats by (a) count(*) as c`, ``)
+	f(cf, `foo | running_stats by (x) sum(y) as z`, `foo | delete z`, `running_stats by (x) sum(y) as z`)
+	f(cf, `foo | stream_context after 10`, `foo`, `stream_context after 10`)
+	f(cf, `foo | copy x as a | stats by (a) count() as c`, `foo | copy x as a | stats_remote by (a) count(*) as c`, `stats_local by (a) import_state(c) as c`)
+	f(cf, `foo | rename a as x | stats by (x) count() as c`, `foo | rename a as x | stats by (x) count(*) as c`, ``)
+	f(cf, `foo | rename a* as x* | stats by (x) count() as c`, `foo | rename a* as x* | stats by (x) count(*) as c`, ``)
+	f(cf, `foo | fields x | stats by (a) count() as c`, `foo | fields x | stats_remote by (a) count(*) as c`, `stats_local by (a) import_state(c) as c`)
+	f(cf, `foo | fields a, x | stats by (a) count() as c`, `foo | fields a, x | stats by (a) count(*) as c`, ``)
+	f(cf, `foo | delete a | stats by (a) count() as c`, `foo | delete a | stats_remote by (a) count(*) as c`, `stats_local by (a) import_state(c) as c`)
+	f(cf, `foo | math x+1 as a | stats by (a) count() as c`, `foo | math (x + 1) as a | stats_remote by (a) count(*) as c`, `stats_local by (a) import_state(c) as c`)
+	f(cf, `foo | format "<x>" as a | stats by (a) count() as c`, `foo | format "<x>" as a | stats_remote by (a) count(*) as c`, `stats_local by (a) import_state(c) as c`)
+	f(cf, `foo | extract "<a> " from x | stats by (a) count() as c`, `foo | extract "<a> " from x | stats_remote by (a) count(*) as c`, `stats_local by (a) import_state(c) as c`)
+	f(cf, `foo | unpack_json | stats by (a) count() as c`, `foo | unpack_json | stats_remote by (a) count(*) as c`, `stats_local by (a) import_state(c) as c`)
+	f(cf, `foo | unpack_json result_prefix "p_" | stats by (a) count() as c`, `foo | unpack_json result_prefix p_ | stats by (a) count(*) as c`, ``)
+	f(cf, `foo | unpack_json fields (x) | stats by (a) count() as c`, `foo | unpack_json fields (x) | stats by (a) count(*) as c`, ``)
+	f(cf, `foo | unroll by (a) | stats by (a) count() as c`, `foo | unroll by (a) | stats_remote by (a) count(*) as c`, `stats_local by (a) import_state(c) as c`)
+	f(cf, `foo | len(x) as y | filter y:>3 | stats by (a) count() as c`, `foo | len(x) as y | filter y:>3 | stats by (a) count(*) as c`, ``)
+	f(cfStream, `foo | stream_context after 10`, `foo | stream_context after 10`, ``)
+	f(cfStream, `foo | stats by (_stream_id) count() as c`, `foo | stats by (_stream_id) count(*) as c`, ``)
+}
+
 func TestNetQueryRunnerQueryMemory(t *testing.T) {
 	// This test changes the global query memory limiter, so it must not run in parallel.
 	ml := getQueryMemoryLimiter()
@@ -177,4 +253,177 @@ func TestNetQueryRunnerQueryMemory(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not enough memory:") {
 		t.Fatalf("unexpected error; got %v; want the query memory limit error", err)
 	}
+}
+
+func TestNetQueryRunnerColocatedFields(t *testing.T) {
+	f := func(colocatedFields [][]string, qStr, remoteQueryExpected string) {
+		t.Helper()
+
+		runNetQuery := func(_ *QueryContext, writeBlock WriteDataBlockFunc) error {
+			var db DataBlock
+			db.SetColumns([]BlockColumn{{Name: "x", Values: []string{"v1", "v2"}}})
+			writeBlock(0, &db)
+			return nil
+		}
+
+		var remoteQuery string
+		netSearch := func(_ <-chan struct{}, q *Query, _ WriteDataBlockFunc) error {
+			remoteQuery = q.String()
+			return nil
+		}
+
+		q := mustParseQuery(qStr)
+		qctx := newTestQueryContext(nil, q)
+		nqr := NewNetQueryRunner(qctx, runNetQuery, func(_ uint, _ *DataBlock) {})
+		nqr.SetColocatedFields(colocatedFields, nil)
+		if err := nqr.Run(context.Background(), 1, netSearch); err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		if remoteQuery != remoteQueryExpected {
+			t.Fatalf("unexpected remote query\ngot\n%s\nwant\n%s", remoteQuery, remoteQueryExpected)
+		}
+	}
+
+	cf := [][]string{{"a", "b"}}
+
+	// subqueries, which can be executed at storage nodes
+	f(cf, `b:in(error | uniq by (a))`, `b:in(error | uniq by (a))`)
+	f(cf, `b:in(error | keep a)`, `b:in(error | fields a)`)
+	f(cf, `b:in(error | stats by (a) count() c | filter c:>5 | keep a)`, `b:in(error | stats by (a) count(*) as c | filter c:>5 | fields a)`)
+	f(cf, `b:in(a:in(error | uniq by (a)) | uniq by (a))`, `b:in(a:in(error | uniq by (a)) | uniq by (a))`)
+	f(cf, `* | filter b:in(error | uniq by (a)) | count()`, `b:in(error | uniq by (a)) | stats_remote count(*) as "count(*)"`)
+	f(cf, `!b:in(error | uniq by (a))`, `!b:in(error | uniq by (a))`)
+	f(cf, `b:in(error | uniq by (a) with hits | fields a)`, `b:in(error | uniq by (a) with hits | fields a)`)
+	f(cf, `b:in(error | rename a as x | fields x)`, `b:in(error | rename a as x | fields x)`)
+	f(cf, `b:in(error | join by (a) (warn | uniq by (a)) inner | uniq by (a))`, `b:in(error | join by (a) (warn | uniq by (a)) inner | uniq by (a))`)
+	f(cf, `* | copy a as c | filter c:in(error | uniq by (a))`, `* | copy a as c | filter c:in(error | uniq by (a))`)
+	f([][]string{{"a", "b"}, {"b", "c"}}, `c:in(error | uniq by (a))`, `c:in(error | uniq by (a))`)
+	f([][]string{{"a"}, {"b"}}, `b:in(error | uniq by (a))`, `b:in(v1,v2)`)
+
+	// subqueries, which must be executed locally
+	f(nil, `b:in(error | uniq by (a))`, `b:in(v1,v2)`)
+	f(cf, `c:in(error | uniq by (c))`, `c:in(v1,v2)`)
+	f(cf, `b:in(error | uniq by (c))`, `b:in(v1,v2)`)
+	f(cf, `b:in(error | uniq by (a) limit 10)`, `b:in(v1,v2)`)
+	f(cf, `b:in(error | sort by (_time) | limit 10 | keep a)`, `b:in(v1,v2)`)
+	f(cf, `b:in(error | rename c as a | keep a)`, `b:in(v1,v2)`)
+	f(cf, `b:in(error | stats by (c) count() a | keep a)`, `b:in(v1,v2)`)
+	f(cf, `b:in(c:in(x | uniq by (c)) | uniq by (a))`, `b:in(v1,v2)`)
+	f(cf, `b:contains_any(error | uniq by (a))`, `b:contains_any(v1,v2)`)
+	f(cf, `a*:in(error | uniq by (a))`, `a*:in(v1,v2)`)
+	f(cf, `* | copy c as a | filter a:in(error | uniq by (a))`, `* | copy c as a | filter a:in(v1,v2)`)
+	f(cf, `* | stats by (c) count() as a | filter a:in(error | uniq by (a))`, `* | stats_remote by (c) count(*) as a`)
+	f(cf, `b:in(error | join by (c) (warn | uniq by (c)) inner | uniq by (a))`, `b:in(v1,v2)`)
+	f(cf, `_stream_id:in(error | uniq by (_stream_id))`, `_stream_id:in()`)
+	f([][]string{{"_stream_id"}}, `_stream_id:in(error | uniq by (_stream_id))`, `_stream_id:in(error | uniq by (_stream_id))`)
+}
+
+func TestNetQueryRunnerMisplacedLogs(t *testing.T) {
+	const (
+		checkOK = iota
+		checkMisplaced
+		checkPartial
+		checkError
+	)
+
+	f := func(qStr string, checkResult int, remoteQueryExpected, checkQueryExpected string, isColocatedExpected bool) {
+		t.Helper()
+
+		misplacedLogsFilter, err := ParseFilter(`misplaced:=1`)
+		if err != nil {
+			t.Fatalf("cannot parse filter: %s", err)
+		}
+
+		var checkQuery string
+		runNetQuery := func(qctx *QueryContext, writeBlock WriteDataBlockFunc) error {
+			qStr := qctx.Query.String()
+			if !strings.Contains(qStr, "misplaced:=1") {
+				var db DataBlock
+				db.SetColumns([]BlockColumn{{Name: "x", Values: []string{"v1", "v2"}}})
+				writeBlock(0, &db)
+				return nil
+			}
+			if !qctx.Query.IsColocated() {
+				t.Fatalf("the check query must be colocated")
+			}
+			checkQuery = qStr
+			switch checkResult {
+			case checkMisplaced:
+				var db DataBlock
+				db.SetColumns([]BlockColumn{{Name: "misplaced", Values: []string{"1"}}})
+				writeBlock(0, &db)
+			case checkError:
+				return fmt.Errorf("the node doesn't store the data")
+			}
+			qctx.QueryStats.MergeQueryCompleteness(checkResult == checkPartial)
+			return nil
+		}
+
+		var remoteQuery string
+		var isColocated bool
+		netSearch := func(_ <-chan struct{}, q *Query, _ WriteDataBlockFunc) error {
+			remoteQuery = q.String()
+			isColocated = q.IsColocated()
+			return nil
+		}
+
+		q := mustParseQuery(qStr)
+		qctx := newTestQueryContext(nil, q)
+		nqr := NewNetQueryRunner(qctx, runNetQuery, func(_ uint, _ *DataBlock) {})
+		nqr.SetColocatedFields([][]string{{"a", "b"}}, misplacedLogsFilter)
+		if err := nqr.Run(context.Background(), 1, netSearch); err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		if remoteQuery != remoteQueryExpected {
+			t.Fatalf("unexpected remote query\ngot\n%s\nwant\n%s", remoteQuery, remoteQueryExpected)
+		}
+		if checkQuery != checkQueryExpected {
+			t.Fatalf("unexpected check query\ngot\n%s\nwant\n%s", checkQuery, checkQueryExpected)
+		}
+		if isColocated != isColocatedExpected {
+			t.Fatalf("unexpected IsColocated for the remote query; got %v; want %v", isColocated, isColocatedExpected)
+		}
+	}
+
+	// no misplaced logs
+	f(`foo | stats by (a) count() as c`, checkOK, `foo | stats by (a) count(*) as c`, `misplaced:=1 | limit 1`, true)
+	f(`_time:[2026-01-01T00:00:00Z, 2026-01-02T00:00:00Z) b:in(_time:[2025-12-31T00:00:00Z, 2026-01-01T00:00:00Z) error | uniq by (a))`, checkOK,
+		`_time:[2026-01-01T00:00:00Z,2026-01-02T00:00:00Z) b:in(_time:[2025-12-31T00:00:00Z,2026-01-01T00:00:00Z) error | uniq by (a))`,
+		`_time:[2025-12-31T00:00:00.000000000Z,2026-01-01T23:59:59.999999999Z] misplaced:=1 | limit 1`, true)
+
+	// misplaced logs, incomplete or failed check
+	f(`foo | stats by (a) count() as c`, checkMisplaced, `foo | stats_remote by (a) count(*) as c`, `misplaced:=1 | limit 1`, false)
+	f(`foo | stats by (a) count() as c`, checkPartial, `foo | stats_remote by (a) count(*) as c`, `misplaced:=1 | limit 1`, false)
+	f(`foo | stats by (a) count() as c`, checkError, `foo | stats_remote by (a) count(*) as c`, `misplaced:=1 | limit 1`, false)
+	f(`b:in(error | uniq by (a))`, checkMisplaced, `b:in(v1,v2)`, `misplaced:=1 | limit 1`, false)
+
+	// colocated fields do not change the query
+	f(`foo | stats by (x) count() as c`, checkMisplaced, `foo | stats_remote by (x) count(*) as c`, ``, false)
+}
+
+func TestIsQueryChangedByColocatedFields(t *testing.T) {
+	cf := newColocatedFields([][]string{{"a", "b"}})
+
+	f := func(qStr string, resultExpected bool) {
+		t.Helper()
+
+		q := mustParseQuery(qStr)
+		qStrOrig := q.String()
+		if result := isQueryChangedByColocatedFields(q, cf); result != resultExpected {
+			t.Fatalf("unexpected result for %s; got %v; want %v", qStr, result, resultExpected)
+		}
+		if s := q.String(); s != qStrOrig {
+			t.Fatalf("the query must not be changed\ngot\n%s\nwant\n%s", s, qStrOrig)
+		}
+	}
+
+	f(`*`, false)
+	f(`a:in(x, y, z) | count()`, false)
+	f(`options(concurrency=2) a:in(x, y) | stats by (x) count()`, false)
+	f(`foo | stats by (a) count()`, true)
+	f(`foo | uniq by (b)`, true)
+	f(`foo | stats by (a) count() | sort by (a)`, true)
+	f(`a:in(foo | fields a) | count()`, true)
+	f(`foo | filter b:in(bar | fields b) | count()`, true)
+	f(`foo | join by (a) (bar | fields a)`, true)
 }

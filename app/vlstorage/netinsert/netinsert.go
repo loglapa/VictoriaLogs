@@ -174,7 +174,7 @@ func (sn *storageNode) debugFlush() {
 	sn.flushPendingData(true)
 
 	// Instruct sn to convert the received samples into searchable parts.
-	if err := sn.doRequest("/internal/rpc/force_flush", nil); err != nil {
+	if err := sn.doRequest("/internal/rpc/force_flush", url.Values{}, nil); err != nil {
 		logger.Errorf("cannot convert pending samples into searchable parts: %s", err)
 	}
 }
@@ -232,7 +232,7 @@ func (sn *storageNode) mustSendInsertRequest(pendingData *bytesutil.ByteBuffer) 
 		sn.s.pendingDataBuffers <- pendingData
 	}()
 
-	err := sn.sendInsertRequest(pendingData)
+	err := sn.sendInsertRequest(pendingData, false)
 	if err == nil {
 		return
 	}
@@ -240,7 +240,7 @@ func (sn *storageNode) mustSendInsertRequest(pendingData *bytesutil.ByteBuffer) 
 	if !errors.Is(err, errTemporarilyDisabled) && !errors.Is(err, errConcurrencyLimitReached) {
 		logger.Warnf("%s; re-routing the data block to the remaining nodes", err)
 	}
-	for !sn.s.sendInsertRequestToAnyNode(pendingData) {
+	for !sn.s.sendInsertRequestToAnyNode(pendingData, sn) {
 		logger.Errorf("cannot send pending data to storage nodes, since all of them are unavailable or overloaded; re-trying to send the data in a second")
 
 		t := timerpool.Get(time.Second)
@@ -255,7 +255,7 @@ func (sn *storageNode) mustSendInsertRequest(pendingData *bytesutil.ByteBuffer) 
 	}
 }
 
-func (sn *storageNode) sendInsertRequest(pendingData *bytesutil.ByteBuffer) error {
+func (sn *storageNode) sendInsertRequest(pendingData *bytesutil.ByteBuffer, isRerouted bool) error {
 	dataLen := pendingData.Len()
 	if dataLen == 0 {
 		// Nothing to send.
@@ -288,18 +288,22 @@ func (sn *storageNode) sendInsertRequest(pendingData *bytesutil.ByteBuffer) erro
 		body = pendingData.NewReader()
 	}
 
-	if err := sn.doRequest("/internal/rpc/insert", body); err != nil {
+	args := url.Values{}
+	if isRerouted {
+		args.Set("rerouted", "1")
+	}
+	if err := sn.doRequest("/internal/rpc/insert", args, body); err != nil {
 		return fmt.Errorf("cannot send data block with the length %d: %w", pendingData.Len(), err)
 	}
 
 	return nil
 }
 
-func (sn *storageNode) doRequest(path string, body io.Reader) error {
+func (sn *storageNode) doRequest(path string, args url.Values, body io.Reader) error {
 	// All the internal endpoints require the POST method.
 	method := "POST"
 
-	reqURL := sn.getRequestURL(path)
+	reqURL := sn.getRequestURL(path, args)
 	req, err := http.NewRequestWithContext(sn.s.sendCtx, method, reqURL, body)
 	if err != nil {
 		return fmt.Errorf("cannot create http %s request for %s: %w", method, reqURL, err)
@@ -337,8 +341,9 @@ func (sn *storageNode) doRequest(path string, body io.Reader) error {
 	return fmt.Errorf("unexpected response status code for request to %s: %d; want 2xx; response body: %q", reqURL, resp.StatusCode, respBody)
 }
 
-func (sn *storageNode) getRequestURL(path string) string {
-	return fmt.Sprintf("%s://%s%s?version=%s", sn.scheme, sn.addr, path, url.QueryEscape(ProtocolVersion))
+func (sn *storageNode) getRequestURL(path string, args url.Values) string {
+	args.Set("version", ProtocolVersion)
+	return fmt.Sprintf("%s://%s%s?%s", sn.scheme, sn.addr, path, args.Encode())
 }
 
 func (sn *storageNode) setDisableTemporarily() {
@@ -428,8 +433,8 @@ func (s *Storage) AddRow(streamHash uint64, r *logstorage.InsertRow) {
 	sn.addRow(r)
 }
 
-// sendInsertRequestToAnyNode controls the rerouting logic when storage node is unavailable or overloaded.
-func (s *Storage) sendInsertRequestToAnyNode(pendingData *bytesutil.ByteBuffer) bool {
+// sendInsertRequestToAnyNode controls the rerouting logic when snOrig storage node is unavailable or overloaded.
+func (s *Storage) sendInsertRequestToAnyNode(pendingData *bytesutil.ByteBuffer, snOrig *storageNode) bool {
 	// collect available storage node indexes
 	availableIdx := make([]int, 0, len(s.sns))
 	currentTime := fasttime.UnixTimestamp()
@@ -444,7 +449,7 @@ func (s *Storage) sendInsertRequestToAnyNode(pendingData *bytesutil.ByteBuffer) 
 	for i := range availableIdx {
 		idx := availableIdx[(startIdx+i)%len(availableIdx)]
 		sn := s.sns[idx]
-		err := sn.sendInsertRequest(pendingData)
+		err := sn.sendInsertRequest(pendingData, sn != snOrig)
 		if err == nil {
 			return true
 		}

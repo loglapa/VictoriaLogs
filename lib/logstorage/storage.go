@@ -1014,7 +1014,7 @@ func (s *Storage) processDeleteTask(ctx context.Context, dt *DeleteTask) bool {
 	defer mem.release()
 
 	// Initialize subqueries
-	qNew, err := initSubqueries(qctx, s.runQuery, false, &mem)
+	qNew, err := initSubqueries(qctx, s.runQuery, false, nil, &mem)
 	if err != nil {
 		logger.Errorf("cannot process delete task with task_id=%q while initializing subqueries: %s; retrying later", dt.TaskID, err)
 		return false

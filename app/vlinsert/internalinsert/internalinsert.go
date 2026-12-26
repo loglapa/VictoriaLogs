@@ -74,11 +74,13 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) {
 		cp.DecolorizeFields = nil
 	}
 
+	isRerouted := r.FormValue("rerouted") == "1"
+
 	encoding := r.Header.Get("Content-Encoding")
 	err = protoparserutil.ReadUncompressedData(r.Body, encoding, maxRequestSize, func(data []byte) error {
 		lmp := cp.NewLogMessageProcessor("internalinsert", false)
 		irp := lmp.(insertutil.InsertRowProcessor)
-		err := parseData(irp, data)
+		err := parseData(irp, data, isRerouted)
 		lmp.MustClose()
 		return err
 	})
@@ -93,7 +95,7 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) {
 
 var unsupportedOptionsLogger = logger.WithThrottler("unsuppoted_options", 5*time.Second)
 
-func parseData(irp insertutil.InsertRowProcessor, data []byte) error {
+func parseData(irp insertutil.InsertRowProcessor, data []byte, isRerouted bool) error {
 	r := logstorage.GetInsertRow()
 	defer logstorage.PutInsertRow(r)
 
@@ -107,6 +109,9 @@ func parseData(irp insertutil.InsertRowProcessor, data []byte) error {
 		src = tail
 		i++
 
+		if isRerouted {
+			r.MarkRerouted()
+		}
 		irp.AddInsertRow(r)
 	}
 

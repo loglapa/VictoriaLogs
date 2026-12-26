@@ -145,9 +145,13 @@ func TestStorageReroutesDataFromUnresponsiveNode(t *testing.T) {
 
 	// The healthy node responds immediately and counts the received insert requests.
 	var insertRequests atomic.Int64
+	var reroutedRequests atomic.Int64
 	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/internal/rpc/insert" {
 			insertRequests.Add(1)
+			if r.FormValue("rerouted") == "1" {
+				reroutedRequests.Add(1)
+			}
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -178,7 +182,7 @@ func TestStorageReroutesDataFromUnresponsiveNode(t *testing.T) {
 	}()
 	for range cap(snUnresponsive.concurrencyCh) {
 		wg.Go(func() {
-			_ = snUnresponsive.sendInsertRequest(data)
+			_ = snUnresponsive.sendInsertRequest(data, false)
 		})
 		select {
 		case <-reachedCh:
@@ -189,7 +193,7 @@ func TestStorageReroutesDataFromUnresponsiveNode(t *testing.T) {
 
 	// A further request to the saturated node must be rejected, not block.
 	limitReached := snUnresponsive.concurrencyLimitReached.Get()
-	if err := snUnresponsive.sendInsertRequest(data); !errors.Is(err, errConcurrencyLimitReached) {
+	if err := snUnresponsive.sendInsertRequest(data, false); !errors.Is(err, errConcurrencyLimitReached) {
 		t.Fatalf("unexpected error when sending to the saturated node; got %v; want %v", err, errConcurrencyLimitReached)
 	}
 	if n := snUnresponsive.concurrencyLimitReached.Get(); n != limitReached+1 {
@@ -197,10 +201,24 @@ func TestStorageReroutesDataFromUnresponsiveNode(t *testing.T) {
 	}
 
 	// The data must still reach the healthy node while the other node is unresponsive.
-	if !s.sendInsertRequestToAnyNode(data) {
+	if !s.sendInsertRequestToAnyNode(data, snUnresponsive) {
 		t.Fatalf("cannot send data to any storage node while one node is unresponsive")
 	}
 	if n := insertRequests.Load(); n != 1 {
 		t.Fatalf("unexpected number of insert requests received by the healthy node; got %d; want 1", n)
+	}
+	if n := reroutedRequests.Load(); n != 1 {
+		t.Fatalf("unexpected number of rerouted insert requests received by the healthy node; got %d; want 1", n)
+	}
+
+	// The data sent to its original node isn't marked as rerouted.
+	if err := s.sns[1].sendInsertRequest(data, false); err != nil {
+		t.Fatalf("cannot send data to the healthy node: %s", err)
+	}
+	if !s.sendInsertRequestToAnyNode(data, s.sns[1]) {
+		t.Fatalf("cannot send data to the healthy node")
+	}
+	if n := reroutedRequests.Load(); n != 1 {
+		t.Fatalf("unexpected number of rerouted insert requests received by the healthy node; got %d; want 1", n)
 	}
 }

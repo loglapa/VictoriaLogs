@@ -381,6 +381,15 @@ type Query struct {
 
 	// timestamp is the timestamp context used for parsing the query.
 	timestamp int64
+
+	// isColocated is set if the query relies on colocated fields set via NetQueryRunner.SetColocatedFields.
+	isColocated bool
+}
+
+// IsColocated returns true if q must be executed at storage nodes, which store logs according to colocated fields
+// set via NetQueryRunner.SetColocatedFields. Such a query may return incorrect results at other nodes.
+func (q *Query) IsColocated() bool {
+	return q.isColocated
 }
 
 func (q *Query) getFinalFilter() filter {

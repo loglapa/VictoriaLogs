@@ -738,6 +738,23 @@ type InsertRow struct {
 	Fields              []Field
 }
 
+// ReroutedFieldName is the name of the field, which is set to "1" for logs stored at another storage node,
+// because the original storage node was unavailable or overloaded during data ingestion.
+const ReroutedFieldName = "_rerouted"
+
+// MarkRerouted adds ReroutedFieldName field to r if it is missing there.
+func (r *InsertRow) MarkRerouted() {
+	for _, f := range r.Fields {
+		if f.Name == ReroutedFieldName {
+			return
+		}
+	}
+	r.Fields = append(r.Fields, Field{
+		Name:  ReroutedFieldName,
+		Value: "1",
+	})
+}
+
 // Reset resets r to zero value.
 func (r *InsertRow) Reset() {
 	r.TenantID.Reset()
